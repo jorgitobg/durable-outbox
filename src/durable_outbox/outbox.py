@@ -457,6 +457,42 @@ class Outbox:
         if cur.rowcount != 1:
             raise StaleReceiptError("receipt is unknown, settled, superseded, or expired")
 
+    def extend_lease(self, receipt: str, *, lease_seconds: float) -> float:
+        """Renew a live claim so a slow send keeps its lease; returns the new expiry.
+
+        Only a claimed, unexpired claim with a matching receipt can be extended, otherwise
+        ``StaleReceiptError``. The new expiry is ``max(current expiry, now + lease_seconds)``:
+        a lease is never shortened. Receipt, attempts and status are untouched. This reduces
+        duplicate sends from slow work but is still at-least-once, not exactly-once.
+        """
+        _nonempty_str("receipt", receipt)
+        lease = _finite_nonneg("lease_seconds", lease_seconds)
+        if lease <= 0 or lease > MAX_LEASE_SECONDS:
+            raise ValueError(f"lease_seconds must be in (0, {MAX_LEASE_SECONDS}], got {lease!r}")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            now = self._now()
+            requested = now + lease
+            if not math.isfinite(requested) or requested <= now:
+                raise ValueError("lease_seconds does not produce a future lease expiry")
+            row = self._conn.execute(
+                "SELECT lease_expires_at FROM outbox "
+                "WHERE receipt = ? AND status = 'claimed' AND lease_expires_at > ?",
+                (receipt, now),
+            ).fetchone()
+            if row is None:
+                raise StaleReceiptError("receipt is unknown, settled, superseded, or expired")
+            expires = max(float(row[0]), requested)
+            self._conn.execute(
+                "UPDATE outbox SET lease_expires_at = ? WHERE receipt = ?", (expires, receipt)
+            )
+            self._conn.execute("COMMIT")
+            return expires
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
     def _backoff(self, attempts: int) -> float:
         delay = self._base_delay
         for _ in range(attempts - 1):

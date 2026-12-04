@@ -89,6 +89,7 @@ are two separate steps:
 
 Consumers must be idempotent. Use the item `key` as the idempotency key on the remote side.
 Choose `lease_seconds` larger than your worst-case send time.
+Alternatively call `extend_lease(receipt, lease_seconds=...)` while the send runs: it succeeds only for a claimed, unexpired, matching receipt (else `StaleReceiptError`), sets the expiry to `max(current, now + lease_seconds)` under the same bounds as `claim`, and changes nothing else. A renewal that arrives after expiry is rejected, so the duplicate-send case above remains possible. Still at-least-once.
 
 ## Database format and retry configuration
 
