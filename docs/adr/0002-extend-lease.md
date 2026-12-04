@@ -16,7 +16,7 @@ recovery of genuinely abandoned work.
 2. A schema change (e.g. a heartbeat column). Rejected: `_validate_format` rejects schema drift and
    there is no migration path.
 3. An explicit `Outbox.extend_lease(receipt, *, lease_seconds)` the caller invokes while working.
-   Chosen: no schema change, same single-statement style as `ack`.
+   Chosen: no schema change, same one-`BEGIN IMMEDIATE`-transaction pattern as `ack`.
 
 ## Decision
 
