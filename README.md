@@ -38,7 +38,7 @@ with Outbox("outbox.sqlite3", max_attempts=5, base_delay=1.0, max_delay=60.0) as
 ## Limits (read these)
 
 * **At-least-once, not exactly-once.** If the remote send succeeds but the local ack is lost
-  (crash, or lease expired during a slow send) the item is sent again. `Outbox.extend_lease(receipt, lease_seconds=...)` lets slow work renew a live lease (never shortens it, stale receipts are rejected), see [ADR 0002](docs/adr/0002-extend-lease.md); it narrows the window but does not make delivery exactly-once. Remote consumers must be
+  (crash, or lease expired during a slow send) the item is sent again. `Outbox.extend_lease(receipt, lease_seconds=...)` lets slow work renew a live lease (never shortens it, stale receipts are rejected), see [ADR 0002](docs/adr/0002-extend-lease.md), and `delivery.deliver_next_renewable` hands a transport a ready-made `renew()` ([ADR 0003](docs/adr/0003-renewable-transport.md)); it narrows the window but does not make delivery exactly-once. Remote consumers must be
   idempotent; use the item key as the idempotency key.
 * **Local filesystem only.** SQLite/WAL is not safe on NFS/SMB; all workers must be on the same
   host. Multiple threads/processes are supported, each with its own `Outbox` connection.
