@@ -10,7 +10,7 @@ unreachable from the delivery helper.
 
 ## Options
 
-1. Pass the receipt to the transport. Rejected: leaks a settle-capable credential into user code.
+1. Pass the receipt to the transport. Rejected: makes ack/nack-by-hand part of the transport's normal surface.
 2. Change `Transport` to take an extra argument. Rejected: breaks every existing transport.
 3. A background heartbeat. Rejected again (hidden threads, see ADR 0002).
 4. A separate opt-in function and protocol. Chosen.
@@ -28,6 +28,10 @@ unreachable from the delivery helper.
   outcome is `sent_but_ack_failed`. Other outcomes are as in `deliver_next`.
 
 ## Consequences
+
+* The transport is trusted code. `renew` is a Python closure over the receipt, so a determined
+  transport could still read it (e.g. via `__closure__`); the design only avoids handing the
+  receipt out as an argument, it is not a sandbox.
 
 * Slow sends can keep their lease without a larger up-front `lease_seconds`.
 * Delivery stays **at-least-once**; a renewal that arrives after expiry is rejected and the item may
