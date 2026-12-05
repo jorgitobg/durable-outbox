@@ -91,6 +91,8 @@ Consumers must be idempotent. Use the item `key` as the idempotency key on the r
 Choose `lease_seconds` larger than your worst-case send time.
 Alternatively call `extend_lease(receipt, lease_seconds=...)` while the send runs: it succeeds only for a claimed, unexpired, matching receipt (else `StaleReceiptError`), sets the expiry to `max(current, now + lease_seconds)` under the same bounds as `claim`, and changes nothing else. A renewal that arrives after expiry is rejected, so the duplicate-send case above remains possible. Still at-least-once.
 
+`delivery.deliver_next_renewable` is the opt-in variant: the transport is called as `transport(payload, key=key, renew=renew)`, where `renew()` (no arguments) runs `extend_lease` for that claim with the original `lease_seconds` and returns the new expiry, or raises `StaleReceiptError` if the lease is already gone ([ADR 0003](adr/0003-renewable-transport.md)). `deliver_next` and plain transports are unchanged. No background thread: you call `renew()` yourself. Delivery is still at-least-once.
+
 ## Database format and retry configuration
 
 `Outbox(path)` creates a new database with format `PRAGMA user_version = 1`, an `outbox`
