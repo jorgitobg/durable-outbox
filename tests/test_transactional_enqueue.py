@@ -239,3 +239,30 @@ def test_hot_journal_of_a_database_without_outbox_is_left_alone(tmp_path: Path) 
     with pytest.raises((ValueError, sqlite3.OperationalError)):
         Outbox(db)
     assert (db.read_bytes(), journal.read_bytes()) == before
+
+
+def test_trigger_named_like_an_outbox_index_is_rejected(tmp_path: Path) -> None:
+    db = tmp_path / "o.sqlite3"
+    with Outbox(db):
+        pass
+    with closing(sqlite3.connect(db)) as conn:
+        index = conn.execute("SELECT sql FROM sqlite_master WHERE name='outbox_ready'").fetchone()[0]
+    _sql(
+        db,
+        "DROP INDEX outbox_ready",
+        "CREATE TRIGGER outbox_ready AFTER INSERT ON outbox BEGIN DELETE FROM outbox; END",
+        index,
+    )
+    with pytest.raises(ValueError, match="unsupported outbox database schema"):
+        Outbox(db)
+
+
+def test_enqueue_in_works_on_a_utf16_application_database(tmp_path: Path) -> None:
+    db = tmp_path / "app.sqlite3"
+    _sql(db, "PRAGMA encoding = 'UTF-16le'", "CREATE TABLE orders (ref TEXT)")
+    Outbox.initialize(db)
+    with Outbox(db) as box, closing(sqlite3.connect(db)) as conn:
+        with conn:
+            conn.execute("INSERT INTO orders VALUES ('a')")
+            box.enqueue_in(conn, "k", 1)
+        assert box.get("k") is not None

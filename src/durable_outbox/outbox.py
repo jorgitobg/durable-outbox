@@ -115,6 +115,11 @@ def _statements(script: str) -> dict[str, str]:
     return found
 
 
+def _decode_path(raw: bytes, encoding: str) -> str:
+    """``CAST(file AS BLOB)`` yields the path in the database's text encoding."""
+    return os.fsdecode(raw) if encoding == "UTF-8" else raw.decode(encoding)
+
+
 def _validate_format(conn: sqlite3.Connection) -> tuple[int, float, float]:
     """Check the outbox's own objects; other tables in the database are the application's.
 
@@ -136,12 +141,13 @@ def _validate_format(conn: sqlite3.Connection) -> tuple[int, float, float]:
         "sqlite_autoindex_outbox_2": None,
     }
     # Anything named like ours, or attached to our tables (indexes, triggers), must match.
-    definitions = {
-        name: sql
+    own = [
+        (name, sql)
         for name, table, sql in objects
         if name.lower() in expected or table in _OWN_TABLES
-    }
-    if definitions != expected:
+    ]
+    # A trigger may share a name with an index: compare the count too, or one would hide the other.
+    if len(own) != len(expected) or dict(own) != expected:
         raise ValueError("unsupported outbox database schema; no automatic migration")
     if shared:
         marker = conn.execute(f"SELECT singleton, version FROM {_MARKER}").fetchall()
@@ -504,6 +510,7 @@ class Outbox:
         cursor = connection.cursor()
         cursor.row_factory = None
         try:
+            encoding = str(cursor.execute("PRAGMA encoding").fetchone()[0])
             files = [
                 row[0]
                 for row in cursor.execute(
@@ -514,7 +521,7 @@ class Outbox:
                 self._path is None
                 or not files
                 or not files[0]
-                or not os.path.samefile(os.fsdecode(files[0]), self._path)
+                or not os.path.samefile(_decode_path(files[0], encoding), self._path)
             ):
                 raise ValueError("connection must be open on the same database file as the outbox")
             now = self._now()
