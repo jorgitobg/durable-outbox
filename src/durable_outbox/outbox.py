@@ -81,6 +81,14 @@ MAX_DELAY_SECONDS = 365 * 86400.0
 MAX_ATTEMPTS = 2**31 - 1
 MAX_CLOCK_SECONDS = 1e12
 _VERSION = 1
+_MARKER = "outbox_format"
+_MARKER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS outbox_format (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    version INTEGER NOT NULL
+);
+"""
+_OWN_TABLES = frozenset({"outbox", "outbox_config", _MARKER})
 _PURGEABLE = frozenset({"done", "dead"})
 _COLUMNS = (
     "item_id",
@@ -96,25 +104,49 @@ _COLUMNS = (
 )
 
 
+def _statements(script: str) -> dict[str, str]:
+    """Map object name to the SQL that ``sqlite_master`` stores for it."""
+    found: dict[str, str] = {}
+    for statement in script.split(";"):
+        statement = statement.strip()
+        if statement:
+            name = statement.split("IF NOT EXISTS ", 1)[1].split()[0].split("(", 1)[0]
+            found[name] = statement.replace("IF NOT EXISTS ", "")
+    return found
+
+
 def _validate_format(conn: sqlite3.Connection) -> tuple[int, float, float]:
-    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    if version != _VERSION:
+    """Check the outbox's own objects; other tables in the database are the application's.
+
+    A dedicated outbox file is marked by ``PRAGMA user_version``. A database initialised with
+    ``Outbox.initialize`` is marked by the ``outbox_format`` table instead, and its
+    ``user_version`` belongs to the application.
+    """
+    objects = [
+        (str(name), str(table).lower(), sql)
+        for name, table, sql in conn.execute("SELECT name, tbl_name, sql FROM sqlite_master")
+    ]
+    shared = any(name.lower() == _MARKER for name, _, _ in objects)
+    if not shared and int(conn.execute("PRAGMA user_version").fetchone()[0]) != _VERSION:
         raise ValueError("unsupported outbox database format/version; no automatic migration")
-    definitions = {
-        str(name): sql for name, sql in conn.execute("SELECT name, sql FROM sqlite_master")
-    }
-    expected = {
+    expected: dict[str, str | None] = {
+        **_statements(_SCHEMA + (_MARKER_SCHEMA if shared else "")),
         "sqlite_sequence": "CREATE TABLE sqlite_sequence(name,seq)",
         "sqlite_autoindex_outbox_1": None,
         "sqlite_autoindex_outbox_2": None,
     }
-    for statement in _SCHEMA.split(";"):
-        statement = statement.strip()
-        if statement:
-            name = statement.split("IF NOT EXISTS ", 1)[1].split()[0].split("(", 1)[0]
-            expected[name] = statement.replace("IF NOT EXISTS ", "")
+    # Anything named like ours, or attached to our tables (indexes, triggers), must match.
+    definitions = {
+        name: sql
+        for name, table, sql in objects
+        if name.lower() in expected or table in _OWN_TABLES
+    }
     if definitions != expected:
         raise ValueError("unsupported outbox database schema; no automatic migration")
+    if shared:
+        marker = conn.execute(f"SELECT singleton, version FROM {_MARKER}").fetchall()
+        if marker != [(1, _VERSION)]:
+            raise ValueError("unsupported outbox database format/version; no automatic migration")
     columns = tuple(str(row[1]) for row in conn.execute("PRAGMA table_info(outbox)"))
     config_columns = tuple(str(row[1]) for row in conn.execute("PRAGMA table_info(outbox_config)"))
     indexes = {str(row[1]) for row in conn.execute("PRAGMA index_list(outbox)")}
@@ -149,6 +181,68 @@ def _finite_nonneg(name: str, value: object) -> float:
     if not math.isfinite(number) or number < 0:
         raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
     return number
+
+
+def _check_busy_timeout(busy_timeout_ms: object) -> None:
+    if (
+        isinstance(busy_timeout_ms, bool)
+        or not isinstance(busy_timeout_ms, int)
+        or not 1 <= busy_timeout_ms <= 3_600_000
+    ):
+        raise ValueError(f"busy_timeout_ms must be an int in [1, 3600000], got {busy_timeout_ms!r}")
+
+
+def _check_config(
+    max_attempts: object, base_delay: object, max_delay: object
+) -> tuple[float | None, float | None]:
+    """Validate explicit retry settings; returns the delays as floats (None if unset)."""
+    if max_attempts is not None and (
+        isinstance(max_attempts, bool)
+        or not isinstance(max_attempts, int)
+        or not 1 <= max_attempts <= MAX_ATTEMPTS
+    ):
+        raise ValueError(f"max_attempts must be an int in [1, {MAX_ATTEMPTS}]")
+    base = _finite_nonneg("base_delay", base_delay) if base_delay is not None else None
+    maximum = _finite_nonneg("max_delay", max_delay) if max_delay is not None else None
+    if base is not None and base > MAX_DELAY_SECONDS:
+        raise ValueError(f"base_delay must be <= {MAX_DELAY_SECONDS}")
+    if maximum is not None and (
+        maximum > MAX_DELAY_SECONDS or (base is not None and maximum < base)
+    ):
+        raise ValueError(f"max_delay must be between base_delay and {MAX_DELAY_SECONDS}")
+    return base, maximum
+
+
+def _resolve_config(
+    max_attempts: int | None, base_delay: float | None, max_delay: float | None
+) -> tuple[int, float, float]:
+    """The settings to store in a new outbox: explicit values or the defaults."""
+    base, maximum = _check_config(max_attempts, base_delay, max_delay)
+    base = 1.0 if base is None else base
+    maximum = 300.0 if maximum is None else maximum
+    if maximum < base:
+        raise ValueError("max_delay must be >= base_delay")
+    return 5 if max_attempts is None else max_attempts, base, maximum
+
+
+def _recover_hot_journal(path: Path, busy_timeout_ms: int) -> None:
+    """Let SQLite roll back a crashed writer's journal, only if the file holds an outbox.
+
+    A read-only connection cannot do it, so format validation would fail after a crash in a
+    rollback-journal database. ``immutable=1`` peeks at the file without touching anything.
+    """
+    uri = f"file:{quote(str(path))}"
+    peek = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True)
+    try:
+        ours = peek.execute("SELECT 1 FROM sqlite_master WHERE name = 'outbox'").fetchone()
+    finally:
+        peek.close()
+    if ours is not None:
+        conn = sqlite3.connect(f"{uri}?mode=rw", uri=True, timeout=busy_timeout_ms / 1000)
+        try:
+            conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        finally:
+            conn.close()
 
 
 def _publish_new_database(target: Path, config: tuple[int, float, float]) -> None:
@@ -204,43 +298,22 @@ class Outbox:
         busy_timeout_ms: int = 30_000,
         create: bool = True,
     ) -> None:
-        if max_attempts is not None and (
-            isinstance(max_attempts, bool)
-            or not isinstance(max_attempts, int)  # pyright: ignore[reportUnnecessaryIsInstance]
-            or not 1 <= max_attempts <= MAX_ATTEMPTS
-        ):
-            raise ValueError(f"max_attempts must be an int in [1, {MAX_ATTEMPTS}]")
-        if (
-            isinstance(busy_timeout_ms, bool)
-            or not isinstance(busy_timeout_ms, int)  # pyright: ignore[reportUnnecessaryIsInstance]
-            or not 1 <= busy_timeout_ms <= 3_600_000
-        ):
-            raise ValueError(
-                f"busy_timeout_ms must be an int in [1, 3600000], got {busy_timeout_ms!r}"
-            )
-        base = _finite_nonneg("base_delay", base_delay) if base_delay is not None else None
-        maximum = _finite_nonneg("max_delay", max_delay) if max_delay is not None else None
-        if base is not None and base > MAX_DELAY_SECONDS:
-            raise ValueError(f"base_delay must be <= {MAX_DELAY_SECONDS}")
-        if maximum is not None and (
-            maximum > MAX_DELAY_SECONDS or (base is not None and maximum < base)
-        ):
-            raise ValueError(f"max_delay must be between base_delay and {MAX_DELAY_SECONDS}")
+        _check_busy_timeout(busy_timeout_ms)
+        base, maximum = _check_config(max_attempts, base_delay, max_delay)
         self._clock = clock
         location = str(path)
         memory = location == ":memory:"
+        self._path = None if memory else Path(location).resolve()
         existing = not memory and Path(location).exists()
         if create and not memory and not existing:
             # Publish a complete database atomically; never initialise a file in place.
-            a = 5 if max_attempts is None else max_attempts
-            b = 1.0 if base is None else base
-            m = 300.0 if maximum is None else maximum
-            if m < b:
-                raise ValueError("max_delay must be >= base_delay")
-            _publish_new_database(Path(location), (a, b, m))
+            _publish_new_database(Path(location), _resolve_config(max_attempts, base, maximum))
             existing = True
         # Check the file before any mutable PRAGMA or write-capable connection.
         if existing:
+            resolved = Path(location).resolve()
+            if create and Path(f"{resolved}-journal").exists():
+                _recover_hot_journal(resolved, busy_timeout_ms)
             probe = sqlite3.connect(
                 f"file:{quote(str(Path(location).resolve()))}?mode=ro", uri=True
             )
@@ -275,17 +348,12 @@ class Outbox:
                     )
                 }
                 if version == 0 and not tables:
-                    a = 5 if max_attempts is None else max_attempts
-                    b = 1.0 if base is None else base
-                    m = 300.0 if maximum is None else maximum
-                    if m < b:
-                        raise ValueError("max_delay must be >= base_delay")
+                    stored = _resolve_config(max_attempts, base, maximum)
                     for statement in _SCHEMA.split(";"):
                         if statement.strip():
                             self._conn.execute(statement)
-                    self._conn.execute("INSERT INTO outbox_config VALUES (1, ?, ?, ?)", (a, b, m))
+                    self._conn.execute("INSERT INTO outbox_config VALUES (1, ?, ?, ?)", stored)
                     self._conn.execute(f"PRAGMA user_version = {_VERSION}")
-                    stored = (a, b, m)
                 else:
                     stored = _validate_format(self._conn)
                 if (
@@ -294,8 +362,12 @@ class Outbox:
                     or (maximum is not None and maximum != stored[2])
                 ):
                     raise ValueError("outbox config mismatch: explicit setting differs from stored")
+                shared = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name = ?", (_MARKER,)
+                ).fetchone()
                 self._conn.execute("COMMIT")
-                if not memory:
+                # The journal mode is persistent: leave an application's database as it is.
+                if not memory and shared is None:
                     self._conn.execute("PRAGMA journal_mode = WAL")
                 self._conn.execute("PRAGMA synchronous = FULL")
             else:
@@ -312,6 +384,54 @@ class Outbox:
                 self._conn.execute("ROLLBACK")
             self._conn.close()
             raise
+
+    @classmethod
+    def initialize(
+        cls,
+        path: str | Path,
+        *,
+        max_attempts: int | None = None,
+        base_delay: float | None = None,
+        max_delay: float | None = None,
+        busy_timeout_ms: int = 30_000,
+    ) -> None:
+        """Add the outbox tables to an existing application database, in one transaction.
+
+        Never creates the file and never touches ``PRAGMA user_version`` or the journal mode.
+        Idempotent; a colliding, partial or altered outbox schema is rejected, not repaired.
+        """
+        if not Path(path).is_file():
+            raise ValueError("database does not exist; initialize() never creates one")
+        config = _resolve_config(max_attempts, base_delay, max_delay)
+        _check_busy_timeout(busy_timeout_ms)
+        conn = sqlite3.connect(
+            f"file:{quote(str(Path(path).resolve()))}?mode=rw",
+            uri=True,
+            isolation_level=None,
+            timeout=busy_timeout_ms / 1000,
+        )
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            ours = _statements(_SCHEMA + _MARKER_SCHEMA)
+            present = any(
+                str(name).lower() in ours or str(table).lower() in _OWN_TABLES
+                for name, table in conn.execute("SELECT name, tbl_name FROM sqlite_master")
+            )
+            if present:
+                stored = _validate_format(conn)
+                for given, value in zip((max_attempts, base_delay, max_delay), stored, strict=True):
+                    if given is not None and given != value:
+                        raise ValueError(
+                            "outbox config mismatch: explicit setting differs from stored"
+                        )
+            else:
+                for statement in ours.values():
+                    conn.execute(statement)
+                conn.execute("INSERT INTO outbox_config VALUES (1, ?, ?, ?)", config)
+                conn.execute(f"INSERT INTO {_MARKER} VALUES (1, {_VERSION})")
+            conn.execute("COMMIT")
+        finally:
+            conn.close()  # rolls back anything uncommitted
 
     @property
     def max_attempts(self) -> int:
@@ -370,6 +490,49 @@ class Outbox:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")
             raise
+
+    def enqueue_in(self, connection: sqlite3.Connection, key: str, payload: Any) -> EnqueueResult:
+        """``enqueue`` inside the caller's open transaction; never commits or rolls it back.
+
+        ``connection`` must be on this outbox's database file. The message exists only once the
+        caller commits, and its durability follows that connection's ``synchronous`` setting.
+        """
+        _nonempty_str("key", key)
+        text = _canonical(payload)
+        if not connection.in_transaction:
+            raise ValueError("enqueue_in needs an open transaction on the connection")
+        cursor = connection.cursor()
+        cursor.row_factory = None
+        try:
+            files = [
+                row[0]
+                for row in cursor.execute(
+                    "SELECT CAST(file AS BLOB) FROM pragma_database_list WHERE name = 'main'"
+                )
+            ]
+            if (
+                self._path is None
+                or not files
+                or not files[0]
+                or not os.path.samefile(os.fsdecode(files[0]), self._path)
+            ):
+                raise ValueError("connection must be open on the same database file as the outbox")
+            now = self._now()
+            # Write first: it takes the write lock, so the lookup below cannot go stale.
+            cursor.execute(
+                "INSERT INTO main.outbox (key, payload, available_at, created_at) "
+                "VALUES (?,?,?,?) ON CONFLICT (key) DO NOTHING",
+                (key, text, now, now),
+            )
+            created = cursor.rowcount == 1
+            item_id, same = cursor.execute(
+                "SELECT item_id, payload = ? FROM main.outbox WHERE key = ?", (text, key)
+            ).fetchone()
+            if not same:
+                raise IdempotencyConflictError(f"key {key!r} exists with a different payload")
+            return EnqueueResult(int(item_id), created)
+        finally:
+            cursor.close()
 
     def claim(self, *, lease_seconds: float) -> Claim | None:
         lease = _finite_nonneg("lease_seconds", lease_seconds)
