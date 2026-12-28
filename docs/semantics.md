@@ -4,7 +4,7 @@ This document is the contract. If the code and this file disagree, that is a bug
 
 ## Data model
 
-One SQLite table, one row per idempotency key. Status is one of:
+One row per idempotency key in the `outbox` table. Status is one of:
 
 | status    | meaning                                                         |
 |-----------|-----------------------------------------------------------------|
@@ -23,6 +23,23 @@ One SQLite table, one row per idempotency key. Status is one of:
   This holds in every state, including `done` and `dead`.
 * Same key + different payload: `IdempotencyConflictError`; the original row is untouched.
 * The write is committed (`synchronous=FULL`, WAL) before `enqueue` returns.
+
+### Enqueue inside the caller's transaction
+
+`enqueue_in(connection, key, payload)` applies the same idempotency rules as `enqueue`, inside the
+transaction already open on `connection`. It never commits or rolls back.
+
+* It raises `ValueError` if the connection has no open transaction or its `main` database is not
+  the outbox's file (an `:memory:` outbox is therefore not supported).
+* The message is visible to workers only after the caller commits; a rollback or a crash before
+  commit leaves neither the business rows nor the message.
+* **Durability is the caller's.** The commit uses the caller's connection, so its `synchronous`
+  setting applies: use `FULL` (or `EXTRA`). With `NORMAL` in WAL mode, or `OFF`, a committed
+  business row and message can both be lost on power failure. They stay atomic except where
+  SQLite itself cannot guarantee it (`OFF`).
+* On `IdempotencyConflictError` the transaction stays open; roll it back unless you really want to
+  commit your other writes without this message.
+* `created_at` and readiness come from the clock at the call, not at commit.
 
 ## Claim, lease, receipt
 
@@ -117,13 +134,27 @@ local filesystem that supports hard links and write permission in the directory;
 exists but is not an outbox database (including an empty file) is rejected, never
 initialised in place. WAL mode is switched on only after the published file validates.
 
-Existing files are inspected read-only before any write-capable initialization. Foreign files,
+Apart from that journal recovery (below), existing files are inspected read-only before any write-capable initialization. Foreign files,
 unknown versions and version-zero prototype databases are rejected, never silently migrated
 or overwritten. Back up and manually export/re-enqueue old data into a **new** database if
 needed; never delete the original to bypass validation. `Outbox(path, create=False)` opens
 an existing supported database read-only for `get`, `stats` and `dead_letters`; no missing
 file is created. CLI `stats` and `dead` use this mode. This is format validation, not a
 promise to parse arbitrary SQLite files or to auto-repair corrupted databases.
+
+### Sharing an application database
+
+`Outbox.initialize(path)` adds `outbox`, `outbox_config` and the `outbox_format` version marker to
+an existing database in one transaction. It never creates the file, never changes
+`PRAGMA user_version` or the journal mode, and is a no-op if already initialised. Validation
+covers only the outbox's own objects (including any index or trigger on those tables); other
+tables are ignored. Partial, altered or colliding outbox objects are rejected. Nothing is
+initialised implicitly: `Outbox(path)` still rejects a database without an outbox. A dedicated
+outbox file may also hold other tables, but its `user_version` stays reserved for the outbox.
+
+In a rollback-journal database (not WAL), workers and application writers block each other, up to
+the busy timeout; WAL is recommended and is yours to enable. After a crash, `Outbox(path)` lets
+SQLite roll back the leftover journal if the file holds an `outbox` table; `create=False` does not.
 
 ## Storage constraints
 

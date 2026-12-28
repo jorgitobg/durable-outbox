@@ -35,6 +35,38 @@ with Outbox("outbox.sqlite3", max_attempts=5, base_delay=1.0, max_delay=60.0) as
             box.ack(claim.receipt)
 ```
 
+## Transactional enqueue (your database)
+
+To make the business row and its message atomic, put the outbox tables in your application's
+database and enqueue inside your own transaction:
+
+```python
+import sqlite3
+
+from durable_outbox import Outbox
+
+# Stand-in for your existing application database.
+app = sqlite3.connect("app.sqlite3")
+app.execute("CREATE TABLE IF NOT EXISTS orders (ref TEXT PRIMARY KEY)")
+app.commit()
+app.execute("PRAGMA synchronous = FULL")  # durability of your commits is your setting
+
+Outbox.initialize("app.sqlite3")  # explicit, idempotent; leaves PRAGMA user_version alone
+
+with Outbox("app.sqlite3") as box:
+    with app:  # commits both rows, or rolls both back on an exception
+        app.execute("INSERT INTO orders VALUES (?)", ("order-42",))
+        box.enqueue_in(app, "order-42", {"amount": 10})
+    claim = box.claim(lease_seconds=30)
+    assert claim is not None and claim.key == "order-42"
+    box.ack(claim.receipt)
+app.close()
+```
+
+`enqueue_in` never commits or rolls back, and refuses a connection with no open transaction.
+With Python's default `sqlite3` settings a transaction only opens at your first write, so write
+the business row first (or execute `BEGIN`). See [ADR 0004](docs/adr/0004-transactional-enqueue.md).
+
 ## Limits (read these)
 
 * **At-least-once, not exactly-once.** If the remote send succeeds but the local ack is lost
