@@ -115,9 +115,11 @@ def _statements(script: str) -> dict[str, str]:
     return found
 
 
-def _decode_path(raw: bytes, encoding: str) -> str:
+def _decode_path(raw: bytes, probe: bytes) -> str:
     """``CAST(file AS BLOB)`` yields the path in the database's text encoding."""
-    return os.fsdecode(raw) if encoding == "UTF-8" else raw.decode(encoding)
+    if probe == b"a":
+        return os.fsdecode(raw)
+    return raw.decode("utf-16-le" if probe == b"a\0" else "utf-16-be")
 
 
 def _validate_format(conn: sqlite3.Connection) -> tuple[int, float, float]:
@@ -510,7 +512,8 @@ class Outbox:
         cursor = connection.cursor()
         cursor.row_factory = None
         try:
-            encoding = str(cursor.execute("PRAGMA encoding").fetchone()[0])
+            # A blob, so the caller's text_factory cannot touch it.
+            probe = bytes(cursor.execute("SELECT CAST('a' AS BLOB)").fetchone()[0])
             files = [
                 row[0]
                 for row in cursor.execute(
@@ -521,7 +524,7 @@ class Outbox:
                 self._path is None
                 or not files
                 or not files[0]
-                or not os.path.samefile(_decode_path(files[0], encoding), self._path)
+                or not os.path.samefile(_decode_path(files[0], probe), self._path)
             ):
                 raise ValueError("connection must be open on the same database file as the outbox")
             now = self._now()

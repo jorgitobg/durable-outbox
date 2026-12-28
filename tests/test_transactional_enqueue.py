@@ -246,7 +246,8 @@ def test_trigger_named_like_an_outbox_index_is_rejected(tmp_path: Path) -> None:
     with Outbox(db):
         pass
     with closing(sqlite3.connect(db)) as conn:
-        index = conn.execute("SELECT sql FROM sqlite_master WHERE name='outbox_ready'").fetchone()[0]
+        query = "SELECT sql FROM sqlite_master WHERE name = 'outbox_ready'"
+        index = conn.execute(query).fetchone()[0]
     _sql(
         db,
         "DROP INDEX outbox_ready",
@@ -257,9 +258,10 @@ def test_trigger_named_like_an_outbox_index_is_rejected(tmp_path: Path) -> None:
         Outbox(db)
 
 
-def test_enqueue_in_works_on_a_utf16_application_database(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+def test_enqueue_in_works_on_a_utf16_application_database(tmp_path: Path, encoding: str) -> None:
     db = tmp_path / "app.sqlite3"
-    _sql(db, "PRAGMA encoding = 'UTF-16le'", "CREATE TABLE orders (ref TEXT)")
+    _sql(db, f"PRAGMA encoding = '{encoding}'", "CREATE TABLE orders (ref TEXT)")
     Outbox.initialize(db)
     with Outbox(db) as box, closing(sqlite3.connect(db)) as conn:
         with conn:
