@@ -224,7 +224,7 @@ def test_https_or_loopback_url_is_accepted(url: str) -> None:
     WebhookTransport(url)
 
 
-@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), 1e30, True, None])
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), 1e30, 10**400, True, None])
 def test_timeout_must_be_finite_and_positive(timeout: Any) -> None:
     with pytest.raises(ValueError):
         WebhookTransport("https://example.test", timeout=timeout)

@@ -46,12 +46,14 @@ send = WebhookTransport("https://example.com/hook", timeout=10)
 deliver_next(box, send, lease_seconds=60)
 ```
 
-POSTs the payload as JSON with the item key in `Idempotency-Key`; 2xx acks, anything else
-(including redirects, which are not followed) is retried with backoff. `https` is required
+POSTs the payload as JSON with the item key in `Idempotency-Key`; 2xx acks while the lease is
+still valid; anything else (including redirects, which are not followed) is retried with
+backoff until `max_attempts`, then dead-lettered. `https` is required
 except to loopback, environment proxies are ignored, and errors omit the URL and response body.
 Keys must be printable ASCII without leading/trailing spaces, otherwise delivery fails and the
 item eventually dead-letters. The key is sent unquoted. `timeout` applies per socket operation,
-not to the whole request, so keep the lease well above it. The receiver must deduplicate:
+not to the whole request, so total request time is not bounded: a slow receiver can outlast
+the lease, and an item it accepted may still end up dead-lettered. The receiver must deduplicate:
 `python -m durable_outbox.webhook_demo` shows a redelivery being ignored.
 
 ## Limits (read these)

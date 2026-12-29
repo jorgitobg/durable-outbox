@@ -74,7 +74,9 @@ class WebhookTransport:
         if not _url_allowed(url):
             # The URL is not echoed: it may hold a token.
             raise ValueError("webhook URL must be https (http only to loopback), without userinfo")
-        if type(timeout) not in (int, float) or not math.isfinite(timeout):
+        if type(timeout) not in (int, float) or (
+            type(timeout) is float and not math.isfinite(timeout)
+        ):
             raise ValueError("timeout must be a finite number of seconds")
         if not 0 < timeout <= 3600:
             raise ValueError("timeout must be in (0, 3600] seconds")
