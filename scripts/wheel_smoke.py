@@ -51,6 +51,10 @@ def smoke(wheel: Path) -> None:
         if "SYNTHETIC DEMO" not in demo:
             raise RuntimeError(f"unexpected demo output:\n{demo}")
 
+        hook = _run([py, "-m", "durable_outbox.webhook_demo"], cwd=run_dir, env=env)
+        if "duplicate ignored" not in hook:
+            raise RuntimeError(f"unexpected webhook demo output:\n{hook}")
+
         db = str(run_dir / "smoke.sqlite3")
         enq = json.loads(
             _run(

@@ -4,7 +4,8 @@ A small, dependency-free (stdlib only, Python >= 3.12) **durable job outbox on S
 idempotent enqueue, leased claims with opaque receipts, retry with bounded exponential backoff,
 dead-lettering, and recovery of abandoned leases. Library plus a tiny JSON CLI.
 
-It is deliberately not a framework: one core class, no scheduler, no network code, no threads.
+It is deliberately not a framework: one core class, no scheduler, no threads; the only network code is the
+opt-in [webhook transport](#webhook-transport-opt-in).
 
 ## What it does
 
@@ -34,6 +35,24 @@ with Outbox("outbox.sqlite3", max_attempts=5, base_delay=1.0, max_delay=60.0) as
         else:
             box.ack(claim.receipt)
 ```
+
+## Webhook transport (opt-in)
+
+```python
+from durable_outbox.delivery import deliver_next
+from durable_outbox.webhook import WebhookTransport
+
+send = WebhookTransport("https://example.com/hook", timeout=10)
+deliver_next(box, send, lease_seconds=60)
+```
+
+POSTs the payload as JSON with the item key in `Idempotency-Key`; 2xx acks, anything else
+(including redirects, which are not followed) is retried with backoff. `https` is required
+except to loopback, environment proxies are ignored, and errors omit the URL and response body.
+Keys must be printable ASCII without leading/trailing spaces, otherwise delivery fails and the
+item eventually dead-letters. The key is sent unquoted. `timeout` applies per socket operation,
+not to the whole request, so keep the lease well above it. The receiver must deduplicate:
+`python -m durable_outbox.webhook_demo` shows a redelivery being ignored.
 
 ## Limits (read these)
 
