@@ -76,8 +76,8 @@ One SQLite table, one row per idempotency key. Status is one of:
 ## Delivery helper and what is *not* guaranteed
 
 `delivery.deliver_next` does claim -> `transport(payload, key=key)` -> ack/nack. The transport is called
-**outside** any database transaction. The library never opens a network connection; tests and
-demo use `FakeTransport` (whose `sent` entries are `(key, payload)` tuples). `nack` replaces
+**outside** any database transaction. The only code that opens a network connection is the opt-in
+`webhook.WebhookTransport`; the other tests and `durable_outbox.demo` use `FakeTransport` (whose `sent` entries are `(key, payload)` tuples). `nack` replaces
 unpaired Unicode surrogates in error strings; `deliver_next` also handles exceptions whose
 `__str__` raises. Error messages are diagnostic only, not stable API data.
 
