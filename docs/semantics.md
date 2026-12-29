@@ -11,7 +11,7 @@ One SQLite table, one row per idempotency key. Status is one of:
 | `pending` | ready once `available_at <= now`                                |
 | `claimed` | leased to a worker until `lease_expires_at` (exclusive)         |
 | `done`    | acknowledged; row is kept so later duplicate enqueues dedupe (until an explicit purge) |
-| `dead`    | `max_attempts` exhausted; kept for inspection, never reclaimed  |
+| `dead`    | `max_attempts` exhausted; kept for inspection, not reclaimed unless requeued |
 
 `attempts` counts claims (each successful `claim()` increments it).
 
@@ -57,6 +57,15 @@ One SQLite table, one row per idempotency key. Status is one of:
   its worker cannot loop forever. Abandoned leases are retried immediately (no backoff).
 * Recovery needs no special restart step: state lives in the file, so a restarted process just
   calls `claim()` again.
+
+## Requeue (redrive) of dead letters
+
+`requeue(keys=None, *, dry_run=True)` moves `dead` rows, and only those, back to `pending` in one
+transaction: `attempts = 0`, `available_at = now`; `item_id`, key, payload, `created_at` and
+`last_error` are unchanged. Receipts are random per claim, not derived from the attempt number, so
+a receipt from before the item died stays stale. It does not reopen expired leases first: run
+`recover` (or `claim`) to dead-letter abandoned claims. See
+[adr/0005-requeue-dead-letters.md](adr/0005-requeue-dead-letters.md).
 
 ## Time and numeric validation
 

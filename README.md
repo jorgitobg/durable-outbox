@@ -40,6 +40,9 @@ with Outbox("outbox.sqlite3", max_attempts=5, base_delay=1.0, max_delay=60.0) as
 * **At-least-once, not exactly-once.** If the remote send succeeds but the local ack is lost
   (crash, or lease expired during a slow send) the item is sent again. `Outbox.extend_lease(receipt, lease_seconds=...)` lets slow work renew a live lease (never shortens it, stale receipts are rejected), see [ADR 0002](docs/adr/0002-extend-lease.md), and `delivery.deliver_next_renewable` hands a transport a ready-made `renew()` ([ADR 0003](docs/adr/0003-renewable-transport.md)); it narrows the window but does not make delivery exactly-once. Remote consumers must be
   idempotent; use the item key as the idempotency key.
+* **Requeueing a dead item can repeat its side effect.** A dead item may already have reached the
+  remote system (lost ack, timeout, expired lease), so running a non-idempotent effect again
+  duplicates it. Check before using `requeue`.
 * **Local filesystem only.** SQLite/WAL is not safe on NFS/SMB; all workers must be on the same
   host. Multiple threads/processes are supported, each with its own `Outbox` connection.
 * **Plaintext database.** No encryption, redaction or secret management. Don't store secrets.
@@ -62,6 +65,18 @@ durable-outbox purge --db outbox.sqlite3 --older-than-seconds 2592000 --status d
 ```
 
 `pending` and `claimed` rows are never deleted. Choose a cutoff well above your longest item lifetime and duplicate-enqueue window.
+
+### Requeueing dead letters (opt-in)
+
+```bash
+# dry run: counts the dead items that would be requeued
+durable-outbox requeue --db outbox.sqlite3 --key order-42
+# really requeue them (--all instead of --key selects every dead item)
+durable-outbox requeue --db outbox.sqlite3 --key order-42 --execute
+```
+
+In Python: `box.requeue(["order-42"], dry_run=False)`. Only `dead` rows change; they get a fresh
+attempt budget. See [ADR 0005](docs/adr/0005-requeue-dead-letters.md).
 
 Full contract: [docs/semantics.md](docs/semantics.md).
 

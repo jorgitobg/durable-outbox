@@ -44,12 +44,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--older-than-seconds", type=float, required=True)
     p.add_argument("--status", action="append", required=True, help="done or dead; repeat for both")
     p.add_argument("--execute", action="store_true", help="really delete (default: dry run)")
+    p = add("requeue")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--key", action="append", help="dead item to redrive; repeatable")
+    which.add_argument("--all", action="store_true", help="redrive every dead item")
+    p.add_argument("--execute", action="store_true", help="really requeue (default: dry run)")
     return parser
 
 
 def _run(args: argparse.Namespace) -> Any:
     max_attempts: int | None = getattr(args, "max_attempts", None)
-    if args.command == "purge" and not Path(args.db).exists():
+    if args.command in {"purge", "requeue"} and not Path(args.db).exists():
         raise ValueError(f"outbox database does not exist: {args.db}")
     with Outbox(
         args.db, max_attempts=max_attempts, create=args.command not in {"stats", "dead"}
@@ -77,6 +82,9 @@ def _run(args: argparse.Namespace) -> Any:
                     statuses=args.status,
                     dry_run=not args.execute,
                 )
+                return {"dry_run": not args.execute, "matched": matched}
+            case "requeue":
+                matched = box.requeue(args.key, dry_run=not args.execute)
                 return {"dry_run": not args.execute, "matched": matched}
             case _:
                 raise AssertionError(args.command)  # pragma: no cover

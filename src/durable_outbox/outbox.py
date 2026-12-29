@@ -546,6 +546,47 @@ class Outbox:
         ).fetchall()
         return [Item(int(r[0]), str(r[1]), json.loads(r[2]), r[3], int(r[4]), r[5]) for r in rows]
 
+    def requeue(self, keys: Iterable[str] | None = None, *, dry_run: bool = True) -> int:
+        """Return ``dead`` rows to ``pending`` (or, by default, only count them).
+
+        ``keys=None`` selects every dead row; unknown keys and rows in any other status are
+        ignored. A requeued row is ready now with ``attempts`` reset to 0, so it gets the full
+        ``max_attempts`` again. Its identity, payload, ``created_at`` and ``last_error`` are
+        kept, and receipts issued before it died stay stale. Running it again repeats whatever
+        side effects the earlier attempts already had. Returns the number of matching rows.
+        """
+        chosen: list[str] | None = None
+        if keys is not None:
+            if isinstance(keys, str | bytes):
+                raise ValueError("keys must be an iterable of key strings, not a single string")
+            chosen = list(dict.fromkeys(_nonempty_str("key", key) for key in keys))
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if chosen is None:
+                ids = self._conn.execute("SELECT item_id FROM outbox WHERE status = 'dead'")
+                matched = [row[0] for row in ids]
+            else:
+                matched = [
+                    row[0]
+                    for key in chosen
+                    for row in self._conn.execute(
+                        "SELECT item_id FROM outbox WHERE key = ? AND status = 'dead'", (key,)
+                    )
+                ]
+            if not dry_run and matched:
+                now = self._now()
+                self._conn.executemany(
+                    "UPDATE outbox SET status = 'pending', attempts = 0, available_at = ? "
+                    "WHERE item_id = ? AND status = 'dead'",
+                    [(now, item_id) for item_id in matched],
+                )
+            self._conn.execute("COMMIT")
+            return len(matched)
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
     def get(self, key: str) -> Item | None:
         row = self._conn.execute(
             "SELECT item_id, key, payload, status, attempts, last_error FROM outbox WHERE key = ?",
