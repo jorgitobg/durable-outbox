@@ -44,7 +44,7 @@ with Outbox("outbox.sqlite3", max_attempts=5, base_delay=1.0, max_delay=60.0) as
   host. Multiple threads/processes are supported, each with its own `Outbox` connection.
 * **Plaintext database.** No encryption, redaction or secret management. Don't store secrets.
 * Ordering is by readiness time then insertion; it is not strict FIFO once retries happen.
-* Writers serialize on SQLite's write lock; no throughput numbers are claimed or measured.
+* Writers serialize on SQLite's write lock, so extra workers do not add write capacity. No throughput is promised; [benchmarks/](benchmarks/README.md) has a reproducible script and [one machine's measurement](benchmarks/RESULTS.md).
 * Retention is manual and opt-in: `Outbox.purge(...)` / `durable-outbox purge` delete `done`/`dead` rows by item age (`created_at`, not completion time); dry run by default. A purged key can be enqueued again and the work repeats. See [ADR 0001](docs/adr/0001-purge-terminal-rows.md). No automatic retention, no priorities, no jitter, no metrics, no async API.
 * The CLI uses the real clock and is a thin convenience; it is not a daemon.
 * Retry settings are stored once per database; reopening and CLI commands inherit them. An
@@ -76,6 +76,7 @@ pytest
 python -m durable_outbox.demo
 python -m build            # wheel + sdist in dist/
 python scripts/wheel_smoke.py dist/*.whl   # install the wheel in a fresh venv, run CLI + demo
+python benchmarks/throughput.py            # optional, not in CI: rewrites benchmarks/RESULTS.md
 ```
 
 The demo is synthetic: fixed data, a manual clock, a fake transport, a throwaway temp database,
